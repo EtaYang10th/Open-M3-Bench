@@ -10,7 +10,7 @@
   <a href="https://arxiv.org/abs/2511.17729">
     <img src="https://img.shields.io/badge/arXiv-2511.17729-b31b1b.svg" alt="arXiv">
   </a>
-  <a href="https://etayang10th.github.io/m3-bench.github.io/">
+  <a href="https://etayang10th.github.io/m3-bench-blog/">
     <img src="https://img.shields.io/badge/Blog-m3--bench.github.io-1a56db?logo=github&logoColor=white" alt="M3-Bench blog">
   </a>
   <a href="https://github.com/EtaYang10th/Open-M3-Bench/blob/main/LICENSE">
@@ -34,7 +34,7 @@
   </a>
 </p>
 
-Project blog: [m3-bench.github.io](https://etayang10th.github.io/m3-bench.github.io/)
+Project blog: [m3-bench-blog](https://etayang10th.github.io/m3-bench-blog/)
 
 A lightweight benchmarking and analysis suite around the Model Context Protocol (MCP). It orchestrates multiple MCP servers, drives different LLMs to complete tasks, produces reproducible results, and offers step-wise evaluations and visualizations. 🎯
 
