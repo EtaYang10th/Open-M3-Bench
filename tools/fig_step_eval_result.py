@@ -5,7 +5,7 @@ import json
 import sys
 import re
 from pathlib import Path
-from typing import Dict, List, Any
+from typing import Dict, List
 import matplotlib.pyplot as plt
 import pandas as pd
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox, TextArea, HPacker

@@ -48,11 +48,12 @@ A lightweight benchmarking and analysis suite around the Model Context Protocol 
 
 ## Changelog 📝
 
-- 2025-11-20: Initial public release of M3‑Bench.
-- 2026-1-26: Added optional support for the total number of tools, and added three new CV-related test metrics.
-- 2026-5-10: Replaced the paid **DINO-X-MCP** (cloud API, quota-limited) with a local **Ultralytics YOLO / YOLO-World** drop-in (`mcp-yolo`). Same tool names (`detect-all-objects`, `detect-objects-by-text`) and payload shape, no cloud key or quota. The old `dinox-mcp` entry in `mcp_servers.json` is kept but set to `"disabled": true`.
-- 2026-7-23: Added a **local fallback layer** for unstable/dead external APIs (StableToolBench-style: real → record-replay cache → LLM simulator), **default OFF**. Added retry/backoff to arXiv and cache/retry to car-price (now defaults to the free no-auth parallelum FIPE mirror), and removed a hardcoded token from `servers/car-price-mcp-main/app.py`. See [Local Fallback / Mock Layer](#local-fallback--mock-layer-).
-- 2026-7-25: Reliability and cost pass over the agent loop. Tool-produced images are now shown to the model, not just named; image media types come from magic bytes; per-round instructions use the `user` role. Added per-task timeout and bounded requeue to kill unbounded hangs. Cut LLM requests 61-80% and image payload ~85% by merging the prepare/work stages, dropping the end-stage call, and truncating tool results in history only. Optional per-task workspaces under `media/runs/` (`M3_WORKSPACE_MODE`). All switches in [Switches](#switches-environment-variables), each revertible.
+- 2025-11-20: Initial public release.
+- 2026-01-26: Added total-tool-count support and CV evaluation metrics.
+- 2026-05-10: Replaced the paid DINO-X-MCP dependency with the local `mcp-yolo` implementation.
+- 2026-07-23: Added the optional real-call → replay-cache → LLM-simulator fallback path. Existing runs remain unchanged by default.
+- 2026-07-25: Added bounded task execution, image transport cleanup, context truncation, and optional per-task workspaces.
+- 2026-12-20: Consolidated MCP simulation under `tools/mcp_simulation/`. Added per-server startup isolation, timeout fallback, structured MCP error handling, allowlisted contract-shaped fallbacks, cache provenance controls, deterministic failure injection, and regression tests. Cleaned dead imports in the main pipeline and utility scripts while keeping compatibility shims. `GPT-6.2-SOL` now resolves through the root `.env` provider when available, and the stability probe compares multiple models.
 
 ---
 
@@ -215,8 +216,12 @@ visual/OCR/file tools (`ocr`, `mcp-yolo`, `imagesorcery-mcp`, `pyzbar-mcp`,
 | --- | --- | --- |
 | `M3_MOCK_FALLBACK` | `0` (off) | Master switch. `1` enables fallback on real failure. |
 | `M3_MOCK_LLM` | `1` | LLM simulator tier. Set `0` for cache/fixture-only (fully offline/deterministic). |
-| `M3_MOCK_LLM_MODEL` | `claude-opus-4.5` | Model used by the simulator (via the apicursor endpoint). |
+| `M3_MOCK_LLM_MODEL` | `GPT-6.2-SOL` | Model used by the simulator. GPT-6.2-SOL automatically uses the root `.env` `hihiamu_gpt_*` provider when available. |
+| `M3_MOCK_LLM_API_BASE_URL` / `M3_MOCK_LLM_API_KEY` | unset | Optional explicit OpenAI-compatible simulator endpoint. It takes precedence over provider discovery. |
 | `M3_MOCK_MARK_INLINE` | `0` | If `1`, wrap payloads as `{"mocked":true,"tier":...,"result":...}` so mocks are visible inline. |
+| `M3_MOCK_CACHE_SOURCES` | `fixture,llm` | Allowed cache provenance values. Use `all` only when replaying values recorded from GT calls is intentional. |
+| `M3_MOCK_RUNTIME_DIR` | `tools/mock_runtime` | Runtime directory for fixtures, replay cache, and audit logs. |
+| `M3_MCP_INJECT_FAILURE` | unset | Comma-separated qualified tool names for deterministic failure tests. `all` injects a failure for every call. |
 
 Beyond the mock layer, the agent loop reads the switches below. Defaults are the
 recommended settings; each one can be set to `0` to restore the previous
@@ -255,11 +260,28 @@ behaviour, which is useful when bisecting an unexpected result.
 | `M3_LLM_STATS_FILE` | — | Where to write those counters. |
 | `M3_LLM_STATS_FLUSH_EVERY` | `10` | Flush the stats file every N requests, so a run killed by a signal still leaves data behind. |
 
-The LLM simulator reuses the repo's OpenAI-compatible **apicursor** endpoint
-(`CURSOR_API_BASE_URL` / `CURSOR_API_KEY` in `.env`). Every served mock is
+The LLM simulator uses an OpenAI-compatible endpoint. GPT-6.2-SOL prefers the
+root `.env` `hihiamu_gpt_url` and `hihiamu_gpt_key` pair. Other models retain
+the `CURSOR_API_BASE_URL` and `CURSOR_API_KEY` route unless
+`M3_MOCK_LLM_API_BASE_URL` and `M3_MOCK_LLM_API_KEY` are supplied. Every served mock is
 appended to `tools/mock_runtime/logs/_mock_calls.log` (with `mocked: true` and
 the tier) for full auditability — so mocked results are always traceable and do
 not silently pollute benchmark conclusions.
+
+All simulation code is now under `tools/mcp_simulation/`. The old
+`tools/mock_fallback.py` and `tools/llm_simulator.py` paths are compatibility
+shims. Run a bounded model stability probe with:
+
+```bash
+python -m tools.mcp_simulation.stability_probe --repeats 2
+```
+
+The probe reports endpoint success, non-error output, latency, and repeated
+output fingerprints without running the full benchmark.
+
+For the main agent loop, the root `.env` provider can be selected explicitly
+with `--MODEL_PATH hihiamu:gpt-6.2-sol`. The loader maps this prefix to the
+matching `hihiamu_gpt_url` and `hihiamu_gpt_key` variables.
 
 ```bash
 # Example: run offline-resilient (real first, fall back only on failure)
@@ -301,14 +323,6 @@ and the large regenerable discovery outputs (`tools/verify_report.json`,
 (`tools/mock_fallback.py`, `tools/llm_simulator.py`, `tools/record_fixtures.py`)
 and the curated sample fixtures under `tools/mock_runtime/fixtures/` are
 committed, so the repo stays clean and push-ready.
-
----
-
-## FAQ ❓
-
-- Auth/key errors: ensure `.env` contains the right keys matching the selected driver.
-- Missing outputs: check `results/` existence, correct `PRED_PATH/GT_PATH`, and that the model list includes your model.
-- MCP tools unavailable: ensure the server is enabled in `mcp_servers.json` or run the server locally to debug.
 
 
 ---

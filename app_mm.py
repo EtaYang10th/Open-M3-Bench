@@ -10,7 +10,7 @@ Env:  MODEL_PATH=/path/to/qwen   CUDA_VISIBLE_DEVICES="0,1,2,3"
 
 import os, json, asyncio, hashlib, textwrap, argparse, datetime
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, List
+from typing import Any, Dict, Optional, List
 
 from fastapi import FastAPI, File, UploadFile, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse

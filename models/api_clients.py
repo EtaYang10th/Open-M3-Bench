@@ -3,6 +3,7 @@ import re
 import json
 import base64
 import mimetypes
+import threading
 from typing import Any, Dict, List, Tuple, Optional
 from openai import OpenAI  # type: ignore
 import requests
@@ -31,13 +32,41 @@ def _llm_timeout(default: float = 300.0) -> float:
 def _llm_max_retries(default: int = 1) -> int:
     """SDK-level retry budget for LLM HTTP calls (env M3_LLM_MAX_RETRIES).
 
-    The OpenAI SDK defaults to 2 retries and applies ``timeout`` *per attempt*,
-    so a stalled endpoint costs ``timeout * (1 + retries)`` plus backoff before
-    the caller ever sees an exception. Capping it keeps the wall clock bounded
-    and predictable. Set M3_LLM_MAX_RETRIES=2 to restore the SDK default.
+    Generic OpenAI-compatible routes retain one retry for compatibility. The
+    Hihiamu route is handled separately by :func:`_provider_max_retries` and is
+    single-shot unless ``M3_HIHIAMU_MAX_RETRIES`` is explicitly set.
     """
     try:
         return max(0, int(os.environ.get("M3_LLM_MAX_RETRIES", default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _provider_max_retries(base_url_env: str) -> int:
+    """Return the retry budget for one endpoint.
+
+    Hihiamu gets a separate opt-in variable so a stale generic
+    ``M3_LLM_MAX_RETRIES=1`` cannot silently double every paid request.
+    """
+    if str(base_url_env).lower().startswith("hihiamu_"):
+        raw = os.environ.get("M3_HIHIAMU_MAX_RETRIES")
+        if raw is None:
+            return 0
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+    return _llm_max_retries()
+
+
+class LLMBudgetExceeded(RuntimeError):
+    """Raised before an LLM request when the process request budget is full."""
+
+
+def _max_llm_requests(default: int = 0) -> int:
+    """Global application-level LLM request budget, 0 means unlimited."""
+    try:
+        return max(0, int(os.environ.get("M3_MAX_LLM_REQUESTS", default)))
     except (TypeError, ValueError):
         return default
 
@@ -48,9 +77,13 @@ _LLM_STATS: Dict[str, Any] = {
     "tools_chars": 0,
     "image_inlines": 0,
     "image_b64_chars": 0,
+    "image_raw_bytes": 0,
     # path -> {"uploads": n, "b64_chars": total}
     "image_by_path": {},
 }
+
+_REQUEST_COUNT = 0
+_REQUEST_LOCK = threading.Lock()
 
 
 def _stats_enabled() -> bool:
@@ -68,13 +101,11 @@ def _stats_flush_every(default: int = 10) -> int:
 def _record_request(
     messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None
 ) -> None:
-    """Count one outgoing LLM request (opt-in via M3_LLM_STATS=1).
+    """Reserve and count one outgoing LLM request.
 
     ``text_chars`` counts prompt text only; base64 image payloads are tracked
     separately by :func:`_record_image_inline` so the two can be compared.
     """
-    if not _stats_enabled():
-        return
     n = 0
     for m in messages or []:
         c = m.get("content", "")
@@ -84,10 +115,21 @@ def _record_request(
             for part in c:
                 if isinstance(part, dict) and part.get("type") == "text":
                     n += len(part.get("text") or "")
-    _LLM_STATS["requests"] += 1
-    _LLM_STATS["text_chars"] += n
-    _record_tools(tools)
-    if _LLM_STATS["requests"] % _stats_flush_every() == 0:
+    global _REQUEST_COUNT
+    with _REQUEST_LOCK:
+        limit = _max_llm_requests()
+        if limit and _REQUEST_COUNT >= limit:
+            raise LLMBudgetExceeded(
+                f"M3_MAX_LLM_REQUESTS={limit} reached before the next LLM request"
+            )
+        _REQUEST_COUNT += 1
+        if not _stats_enabled():
+            return
+        _LLM_STATS["requests"] += 1
+        _LLM_STATS["text_chars"] += n
+        _record_tools(tools)
+        should_flush = _LLM_STATS["requests"] % _stats_flush_every() == 0
+    if should_flush:
         dump_llm_stats()
 
 
@@ -105,6 +147,9 @@ def _record_image_inline(data_url: str, path: str = "") -> None:
         return
     _LLM_STATS["image_inlines"] += 1
     _LLM_STATS["image_b64_chars"] += len(data_url)
+    encoded = data_url.split(",", 1)[-1]
+    padding = len(encoded) - len(encoded.rstrip("="))
+    _LLM_STATS["image_raw_bytes"] += max(0, ((len(encoded) * 3) // 4) - padding)
     slot = _LLM_STATS["image_by_path"].setdefault(
         os.path.basename(path) or "?", {"uploads": 0, "b64_chars": 0}
     )
@@ -166,15 +211,22 @@ class BaseAPIClient:
 def _extract_image_paths(msgs: List[Dict[str, str]]) -> List[str]:
     """Collect ``file=<abs path>`` marked images, deduplicated in first-seen order.
 
-    The same path legitimately appears in several messages (the initial user
-    message plus every round's image hint). Deduplication keeps one inline copy
-    per request; first-seen order keeps the prefix stable across rounds, which
-    matters for provider-side prompt caching.
+    Only the latest user/system instruction is scanned by default. Scanning every historical
+    ``file=`` marker re-uploads the original image on every round. Set
+    ``M3_IMAGE_HISTORY_MODE=all`` to restore the legacy behavior for an explicit
+    compatibility run.
     """
     paths: List[str] = []
     seen: set = set()
     file_re = re.compile(r"file=([^\s]+)")
-    for m in msgs:
+    scan_msgs = msgs
+    if str(os.environ.get("M3_IMAGE_HISTORY_MODE", "latest")).lower() != "all":
+        scan_msgs = []
+        for m in reversed(msgs):
+            if m.get("role") in {"user", "system"}:
+                scan_msgs = [m]
+                break
+    for m in scan_msgs:
         content = m.get("content", "") or ""
         if not isinstance(content, str):
             continue
@@ -331,8 +383,10 @@ def _openai_chat_tool_call(
     stream: bool = False,
 ) -> Tuple[str, List[ToolCall]]:
     """Shared OpenAI-compatible chat.completions native tool-calling round-trip."""
+    # Reserve before base64 conversion so a hard budget never constructs a
+    # large image payload after the budget is already exhausted.
+    _record_request(messages, tools)
     chat_messages = _messages_to_chat(messages)
-    _record_request(chat_messages, tools)
     kwargs: Dict[str, Any] = {
         "model": model_name,
         "messages": chat_messages,
@@ -1369,33 +1423,51 @@ class CursorAPIClient(BaseAPIClient):
     routed with the ``cursor:`` prefix (see model_loader).
     """
 
-    def __init__(self, model_name: str, max_new_tokens: int = 32768) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        max_new_tokens: int = 32768,
+        base_url_env: str = "CURSOR_API_BASE_URL",
+        api_key_env: str = "CURSOR_API_KEY",
+    ) -> None:
         self.model_name = model_name
         self.max_new_tokens = max_new_tokens
-        base_url = os.environ.get("CURSOR_API_BASE_URL")
-        api_key = os.environ.get("CURSOR_API_KEY")
+        # Hihiamu's OpenAI-compatible gateway currently emits an initial SSE
+        # chunk and then closes tool-call streams with an ``empty response``
+        # error.  Non-streaming chat completions return the same tool calls
+        # reliably, so keep streaming for the historical Cursor route and use
+        # non-streaming requests only for the explicit Hihiamu route.
+        self._use_stream = not str(base_url_env).lower().startswith("hihiamu_")
+        base_url = os.environ.get(base_url_env)
+        api_key = os.environ.get(api_key_env)
         if not base_url:
-            raise RuntimeError("CURSOR_API_BASE_URL not set")
+            raise RuntimeError(f"{base_url_env} not set")
         if not api_key:
-            raise RuntimeError("CURSOR_API_KEY not set")
+            raise RuntimeError(f"{api_key_env} not set")
         # Client-level timeout so a non-returning endpoint can't hang forever.
         self._client = OpenAI(
             api_key=api_key, base_url=base_url,
-            timeout=_llm_timeout(), max_retries=_llm_max_retries(),
+            timeout=_llm_timeout(), max_retries=_provider_max_retries(base_url_env),
         )
 
     def generate_once(self, messages: List[Dict[str, str]]) -> Tuple[str, str]:
-        # This endpoint streams responses; accumulate the text deltas.
+        # Cursor historically streams responses. Hihiamu is selected above to
+        # use non-streaming responses because its SSE tool-call path is flaky.
+        # Reserve before base64 conversion so a hard budget never constructs a
+        # large image payload after the budget is already exhausted.
+        _record_request(messages)
         chat_messages = _messages_to_chat(messages)
-        _record_request(chat_messages)
         _timeout = _llm_timeout()
         stream = self._client.chat.completions.create(
             model=self.model_name,
             messages=chat_messages,
             max_tokens=int(self.max_new_tokens),
-            stream=True,
+            stream=self._use_stream,
             timeout=_timeout,
         )
+        if not self._use_stream:
+            visible = (getattr(stream.choices[0].message, "content", None) or "").strip()
+            return visible, visible
         import time as _time
         _start = _time.monotonic()
         parts: List[str] = []
@@ -1422,5 +1494,5 @@ class CursorAPIClient(BaseAPIClient):
     ) -> Tuple[str, List[ToolCall]]:
         return _openai_chat_tool_call(
             self._client, self.model_name, messages, tools, tool_choice,
-            max_tokens=self.max_new_tokens, stream=True,
+            max_tokens=self.max_new_tokens, stream=self._use_stream,
         )

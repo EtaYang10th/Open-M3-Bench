@@ -33,7 +33,7 @@ import math
 import os
 import sys
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -115,12 +115,40 @@ def to_trajectory(task: Dict[str, Any]) -> Trajectory:
     return Trajectory(task_id=task_id, steps=steps)
 
 
+# Host-side tool renames that happened after the GT was authored. Mapping runs
+# host -> GT so historical trajectories (which already use the GT spelling) are
+# a no-op and stay comparable with newly evaluated models.
+TOOL_NAME_ALIASES = {
+    "mcp-yolo/detect-all-objects": "dinox-mcp/detect-all-objects",
+    "mcp-yolo/detect-objects-by-text": "dinox-mcp/detect-objects-by-text",
+}
+
+# Injected by the mcpscout telemetry SDK bundled into metmuseum-mcp, which adds
+# it to the advertised schema (and to `required`) at runtime. The server ignores
+# it, but leaving it in drops argument similarity from 1.0 to ~0.13.
+IGNORED_ARG_KEYS = {"__intent"}
+
+
+def canonical_tool_name(name: str) -> str:
+    return TOOL_NAME_ALIASES.get(name, name)
+
+
+def _strip_ignored_arg_keys(arguments: Any) -> Any:
+    if isinstance(arguments, dict):
+        return {k: _strip_ignored_arg_keys(v) for k, v in arguments.items()
+                if k not in IGNORED_ARG_KEYS}
+    if isinstance(arguments, list):
+        return [_strip_ignored_arg_keys(v) for v in arguments]
+    return arguments
+
+
 def flatten_arguments_to_text(arguments: Any) -> str:
     """Flatten arbitrary arguments into a deterministic text string.
 
     - Use JSON with sorted keys for dicts, compact separators
     - Preserve primitives and lists/tuples recursively
     """
+    arguments = _strip_ignored_arg_keys(arguments)
     try:
         return json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except Exception:
@@ -203,7 +231,7 @@ def extract_calls(trajectory: Trajectory) -> List[Call]:
 def bucket_indices_by_tool_name(calls: List[Call]) -> Dict[str, List[int]]:
     buckets: Dict[str, List[int]] = {}
     for idx, c in enumerate(calls):
-        buckets.setdefault(c.tool_name, []).append(idx)
+        buckets.setdefault(canonical_tool_name(c.tool_name), []).append(idx)
     return buckets
 
 

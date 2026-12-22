@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, json, asyncio, textwrap, argparse, time
+import os, json, asyncio, textwrap, argparse
 import inspect
-import shutil
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
 from models import create_model_driver
+from models.api_clients import LLMBudgetExceeded
 from mcp_host import MCPHost
-from round_runner import RoundRunner, strip_think
+from round_runner import RoundRunner, strip_think, is_auth_error
 import workspace as ws_mod
 
 import tqdm
@@ -35,8 +34,16 @@ def _task_timeout(default: float = 1800.0) -> float:
         return default
 
 
-def _max_task_requeue(default: int = 2) -> int:
-    """How many times one task may be requeued (env M3_MAX_TASK_REQUEUE)."""
+def _max_task_requeue(default: int = 0, model_spec: str = "") -> int:
+    """How many times one task may be requeued.
+
+    Paid Hihiamu runs require an explicit ``M3_ALLOW_PAID_RETRIES=1`` opt-in so
+    an old shell environment cannot silently replay a full multimodal task.
+    """
+    paid = str(os.environ.get("M3_ALLOW_PAID_RETRIES", "0")).lower()
+    model_hint = str(model_spec or os.environ.get("MODEL_PATH", "")).lower()
+    if model_hint.startswith("hihiamu:") and paid not in {"1", "true", "yes", "on"}:
+        return 0
     try:
         return max(0, int(os.environ.get("M3_MAX_TASK_REQUEUE", default)))
     except (TypeError, ValueError):
@@ -437,8 +444,9 @@ async def main():
         # Maintain mapping of id -> result; seed with existing results
         id_to_result: Dict[Any, Dict[str, Any]] = dict(existing_id_to_result)
 
-        # Process tasks using a queue and worker clients; each worker retries once on failure,
-        # then requeues the task for another client to take over.
+        # Process tasks using a queue and worker clients. A failed task is
+        # requeued only when M3_MAX_TASK_REQUEUE explicitly allows it. There is
+        # no additional hidden retry before the requeue count is updated.
         pbar = tqdm.tqdm(total=len(tasks_to_run), desc="Processing tasks")
         success_id_to_summary: Dict[Any, Dict[str, Any]] = dict(existing_success_id_to_summary)
         fail_id_to_result: Dict[Any, Dict[str, Any]] = {}
@@ -453,7 +461,13 @@ async def main():
         # whole batch hung on it. Cap the total number of times any single task
         # may be handed back to the queue.
         requeue_counts: Dict[Any, int] = {}
-        max_requeue = _max_task_requeue()
+        # Non-empty once any worker sees an auth failure; every worker then drains
+        # the queue without issuing further requests.
+        nonlocal_auth_failure: List[BaseException] = []
+        # Non-empty once the explicit LLM request budget is exhausted. Remaining
+        # tasks are recorded as skipped instead of triggering more API calls.
+        nonlocal_budget_failure: List[BaseException] = []
+        max_requeue = _max_task_requeue(model_spec=model_path)
         task_budget = _task_timeout()
 
         async def _record_task_error(task: Dict[str, Any], exc: BaseException) -> None:
@@ -485,7 +499,10 @@ async def main():
             while True:
                 task: Dict[str, Any] = await task_queue.get()
                 try:
-                    attempt = 0
+                    if nonlocal_auth_failure or nonlocal_budget_failure:
+                        failure = (nonlocal_auth_failure or nonlocal_budget_failure)[0]
+                        await _record_task_error(task, failure)
+                        continue
                     while True:
                         try:
                             # Retrieve GT tools for this task
@@ -583,14 +600,23 @@ async def main():
                                         pass
                             break  # success
                         except Exception as exc:
-                            attempt += 1
-                            if attempt <= 1:
-                                await asyncio.sleep(2.0)
-                                continue
+                            # Credentials never recover mid-run; retrying or
+                            # requeueing every task just multiplies doomed calls.
+                            if is_auth_error(exc):
+                                await _record_task_error(task, exc)
+                                nonlocal_auth_failure.append(exc)
+                                break
+                            if isinstance(exc, LLMBudgetExceeded):
+                                await _record_task_error(task, exc)
+                                nonlocal_budget_failure.append(exc)
+                                break
                             tid = task.get("id")
                             seen = requeue_counts.get(tid, 0)
                             if seen < max_requeue:
                                 requeue_counts[tid] = seen + 1
+                                # A requeue is a complete fresh task attempt.
+                                # There is deliberately no hidden immediate retry
+                                # before this count is updated.
                                 task_queue.put_nowait(task)
                                 break
                             # Budget exhausted: persist an error record so the task

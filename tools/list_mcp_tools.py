@@ -6,7 +6,6 @@ Usage:
 import asyncio
 import json
 import os
-import sys
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters

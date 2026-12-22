@@ -1,7 +1,7 @@
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModel, AutoConfig
+from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModel
 
 
 class BaseLocalDriver:

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, json, asyncio, shutil, random
+import os, re, json, asyncio, random
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional
 
+from models.api_clients import LLMBudgetExceeded
 from models.tool_schema import build_openai_tools
 
 
@@ -118,6 +119,79 @@ def build_workspace_hint(ws_dir: Optional[Path]) -> str:
         f"output file (cropped images, spreadsheets, slides) inside it by passing an "
         f"absolute path under that directory; do not invent paths elsewhere."
     )
+
+
+def is_auth_error(exc: BaseException) -> bool:
+    """Whether an exception is a provider authentication/authorization failure.
+
+    These never succeed on retry (an expired or revoked key stays expired), so
+    retrying burns quota on requests that cannot possibly work.
+    """
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status in (401, 403, "401", "403"):
+        return True
+    text = str(exc)
+    return any(
+        marker in text
+        for marker in ("Invalid token", "invalid_api_key", "Incorrect API key",
+                       "API key is invalid", "Unauthorized")
+    ) or "Error code: 401" in text or "Error code: 403" in text
+
+
+def is_transient_provider_error(exc: BaseException) -> bool:
+    """Return true for failures that should stop the current chain.
+
+    Re-entering the prompt fallback after a 429/5xx sends another full image and
+    tool schema payload. The task-level retry policy can decide whether to try a
+    fresh task attempt, but the same round must not silently branch into a second
+    paid request path.
+    """
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if str(status) in {"408", "409", "425", "429", "500", "502", "503", "504"}:
+        return True
+    text = str(exc).lower()
+    markers = (
+        "error code: 408", "error code: 409", "error code: 425",
+        "error code: 429", "error code: 500", "error code: 502",
+        "error code: 503", "error code: 504", "rate limit",
+        "too many requests", "upstream returned an empty response",
+        "connection reset", "connection aborted", "timed out",
+    )
+    return any(marker in text for marker in markers)
+
+
+def should_fallback_native_error(exc: BaseException) -> bool:
+    """Whether a native tool error may use the prompt fallback."""
+    if isinstance(exc, LLMBudgetExceeded) or is_auth_error(exc) or is_transient_provider_error(exc):
+        return False
+    return _env_on("M3_NATIVE_FALLBACK_ON_ERROR", default=True)
+
+
+def _image_reupload_mode(default: str = "new") -> str:
+    """Select which images are attached to each round's LLM request.
+
+    ``new`` attaches the task inputs on the first round and only newly produced
+    images afterwards. ``all`` restores the legacy behavior. ``none`` is useful
+    for text-only smoke tests.
+    """
+    mode = str(os.environ.get("M3_IMAGE_REUPLOAD_MODE", default)).strip().lower()
+    return mode if mode in {"new", "all", "none"} else default
+
+
+def _tool_format_retries(model_driver: Any) -> int:
+    """Return retries for malformed prompt-based tool JSON.
+
+    Hihiamu's native path should not fall back to prompt parsing. If a caller
+    explicitly disables native tools, one retry remains opt-in through
+    ``M3_TOOL_FORMAT_RETRIES``.
+    """
+    raw = os.environ.get("M3_TOOL_FORMAT_RETRIES")
+    if raw is None and getattr(model_driver, "_use_stream", True) is False:
+        return 0
+    try:
+        return max(0, int(raw if raw is not None else 1))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _instruction_role() -> str:
@@ -421,6 +495,12 @@ class RoundRunner:
         return lines
 
     def _supports_native_tools(self) -> bool:
+        # Native function calling hands the provider a schema and lets it decode
+        # under that constraint, so picking a tool becomes multiple choice. Set
+        # M3_DISABLE_NATIVE_TOOLS=1 to force the prompt-based path instead, where
+        # the model has to emit the tool name and JSON arguments itself.
+        if str(os.environ.get("M3_DISABLE_NATIVE_TOOLS", "0")).lower() not in ("", "0", "false", "no"):
+            return False
         try:
             fn = getattr(self.model_driver, "supports_native_tools", None)
             return bool(fn()) if callable(fn) else False
@@ -585,6 +665,12 @@ class RoundRunner:
         round_groups: List[List[Dict[str, Any]]] = []
         dialogues: List[Dict[str, str]] = []
         results_flat: List[Tuple[Dict[str, Any], str]] = []
+        image_mode = _image_reupload_mode()
+        # ``image_paths`` is the complete pool used to normalize tool
+        # arguments. ``round_image_paths`` is the smaller set attached to this
+        # round's LLM request, which avoids re-uploading the original image on
+        # every turn.
+        round_image_paths = list(image_paths) if image_mode != "none" else []
 
         merge_native = self._merge_prepare_work() and self._supports_native_tools()
 
@@ -593,9 +679,13 @@ class RoundRunner:
             if merge_native:
                 try:
                     prep_visible, tcs = await self._prepare_work_merged(
-                        history, context_tool_names, image_paths, i,
+                        history, context_tool_names, round_image_paths, i,
                     )
                 except Exception as e:
+                    # An expired or revoked key fails every subsequent call too, so
+                    # falling back would only double the number of doomed requests.
+                    if not should_fallback_native_error(e):
+                        raise
                     print(f"[WARN] Merged prepare+work failed ({e}); falling back to two-stage path.")
                     prep_visible, tcs = "", None
                 if tcs is not None:
@@ -613,10 +703,17 @@ class RoundRunner:
                         })
                         break
                     results = await self._call_tools_concurrently(tcs, image_paths)
+                    new_image_paths = self._collect_new_image_paths(results)
                     image_paths = await self._finalize_round(
                         tcs, results, history, round_groups, results_flat,
                         dialogues, prep_visible, last_user, image_paths,
                     )
+                    if image_mode == "all":
+                        round_image_paths = list(image_paths)
+                    elif image_mode == "new":
+                        round_image_paths = new_image_paths
+                    else:
+                        round_image_paths = []
                     if dialogues and dialogues[-1].get("end") == "yes":
                         break
                     continue
@@ -667,17 +764,26 @@ class RoundRunner:
             # ===== Native tool-calling path (preferred) =====
             if self._supports_native_tools() and valid_selected:
                 try:
-                    tcs = await self._work_native(history, valid_selected, image_paths)
+                    tcs = await self._work_native(history, valid_selected, round_image_paths)
                 except Exception as e:
+                    if not should_fallback_native_error(e):
+                        raise
                     print(f"[WARN] Native tool calling failed ({e}); falling back to prompt path.")
                     tcs = []
                 if tcs:
                     tcs = tcs[: self.max_concurrent]
                     results = await self._call_tools_concurrently(tcs, image_paths)
+                    new_image_paths = self._collect_new_image_paths(results)
                     image_paths = await self._finalize_round(
                         tcs, results, history, round_groups, results_flat,
                         dialogues, prep_visible, last_user, image_paths,
                     )
+                    if image_mode == "all":
+                        round_image_paths = list(image_paths)
+                    elif image_mode == "new":
+                        round_image_paths = new_image_paths
+                    else:
+                        round_image_paths = []
                     if dialogues and dialogues[-1].get("end") == "yes":
                         break
                     continue
@@ -688,7 +794,7 @@ class RoundRunner:
             # Fall back to selected_list if validation filtered everything out.
             describe_tools = valid_selected or selected_list
             selected_desc = self._describe_selected(describe_tools)
-            img_section = (build_image_hint(image_paths) + build_workspace_hint(self.ws_dir)).lstrip("\n")
+            img_section = (build_image_hint(round_image_paths) + build_workspace_hint(self.ws_dir)).lstrip("\n")
 
             work_system = (
                 f"Now execute the selected tools for this round. Return STRICT JSON ONLY with a single top-level key 'tool_calls' containing 1 to {self.max_concurrent} items. "
@@ -713,24 +819,27 @@ class RoundRunner:
                 tcs = parse_tool_calls(work_visible)
 
             if not tcs:
-                # Retry once to generate valid tool_calls
-                print("[WARN] Invalid tool_calls JSON detected; prompting model to retry with strict JSON.")
-                retry_messages = work_messages + [{
-                    "role": "system",
-                    "content": (
-                        "Reminder: Your last output was not valid JSON and could not be parsed. "
-                        "Retry now and return STRICT JSON ONLY with a single top-level key 'tool_calls' "
-                        f"containing 1 to {self.max_concurrent} items. Do NOT include markdown fences or any extra text."
-                    ),
-                }]
-                work_visible_retry, _work_full_retry = await asyncio.get_event_loop().run_in_executor(
-                    None, lambda: self.model_driver.generate_once(retry_messages)
-                )
-                work_visible_retry = strip_think(work_visible_retry)
-                tcs = parse_tool_calls(work_visible_retry)
-                if not tcs:
-                    work_visible_retry = strip_tool_box(work_visible_retry)
+                format_retries = _tool_format_retries(self.model_driver)
+                for _ in range(format_retries):
+                    print("[WARN] Invalid tool_calls JSON detected; prompting model to retry with strict JSON.")
+                    retry_messages = work_messages + [{
+                        "role": "system",
+                        "content": (
+                            "Reminder: Your last output was not valid JSON and could not be parsed. "
+                            "Retry now and return STRICT JSON ONLY with a single top-level key 'tool_calls' "
+                            f"containing 1 to {self.max_concurrent} items. Do NOT include markdown fences or any extra text."
+                        ),
+                    }]
+                    work_visible_retry, _work_full_retry = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: self.model_driver.generate_once(retry_messages)
+                    )
+                    work_visible_retry = strip_think(work_visible_retry)
                     tcs = parse_tool_calls(work_visible_retry)
+                    if not tcs:
+                        work_visible_retry = strip_tool_box(work_visible_retry)
+                        tcs = parse_tool_calls(work_visible_retry)
+                    if tcs:
+                        break
 
             if not tcs:
                 # No valid tool calls after retry: a real protocol failure.
@@ -748,10 +857,17 @@ class RoundRunner:
 
             tcs = tcs[: self.max_concurrent]
             results = await self._call_tools_concurrently(tcs, image_paths)
+            new_image_paths = self._collect_new_image_paths(results)
             image_paths = await self._finalize_round(
                 tcs, results, history, round_groups, results_flat,
                 dialogues, prep_visible, last_user, image_paths,
             )
+            if image_mode == "all":
+                round_image_paths = list(image_paths)
+            elif image_mode == "new":
+                round_image_paths = new_image_paths
+            else:
+                round_image_paths = []
             if dialogues and dialogues[-1].get("end") == "yes":
                 break
 

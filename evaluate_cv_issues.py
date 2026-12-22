@@ -24,9 +24,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import os
-import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Set
 
@@ -135,7 +133,14 @@ def to_trajectory(task: Dict[str, Any]) -> Trajectory:
         steps.append(Step(step_index=s_idx, calls=calls))
     return Trajectory(task_id=task_id, steps=steps)
 
+from evaluate_trajectories import (  # noqa: E402
+    canonical_tool_name,
+    _strip_ignored_arg_keys,
+)
+
+
 def flatten_arguments_to_text(arguments: Any) -> str:
+    arguments = _strip_ignored_arg_keys(arguments)
     try:
         return json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except Exception:
@@ -212,7 +217,7 @@ def extract_calls(trajectory: Trajectory) -> List[Call]:
 def bucket_indices_by_tool_name(calls: List[Call]) -> Dict[str, List[int]]:
     buckets: Dict[str, List[int]] = {}
     for idx, c in enumerate(calls):
-        buckets.setdefault(c.tool_name, []).append(idx)
+        buckets.setdefault(canonical_tool_name(c.tool_name), []).append(idx)
     return buckets
 
 def hungarian_bucketed_match(

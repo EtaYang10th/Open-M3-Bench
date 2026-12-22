@@ -1,10 +1,8 @@
 import json
 import subprocess
 import os
-import sys
 import threading
 import queue
-import time
 
 # Configuration
 MCP_SERVERS_FILE = "mcp_servers.json"

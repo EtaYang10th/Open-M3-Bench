@@ -9,6 +9,7 @@ call to :class:`MCPHost`.
 """
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -70,16 +71,22 @@ def build_openai_tools(
     """
     valid = [qn for qn in tool_names if qn in host_tools]
     pairs, name_map = build_name_map(valid)
+    # Gemini-backed endpoints (including OpenAI-compatible resellers) reject the
+    # raw JSON Schema our servers advertise, so allow forcing the sanitizer on.
+    gemini_safe = str(os.environ.get("M3_GEMINI_SAFE_SCHEMA", "0")).lower() not in ("", "0", "false", "no")
     tools: List[Dict[str, Any]] = []
     for qn, esc in pairs:
         _server, _tname, desc, schema = host_tools[qn]
+        params = _ensure_object_schema(schema)
+        if gemini_safe:
+            params = _clean_gemini_schema(params)
         tools.append(
             {
                 "type": "function",
                 "function": {
                     "name": esc,
                     "description": desc or "",
-                    "parameters": _ensure_object_schema(schema),
+                    "parameters": params,
                 },
             }
         )
@@ -87,10 +94,45 @@ def build_openai_tools(
 
 
 def _clean_gemini_schema(schema: Any) -> Dict[str, Any]:
-    """Strip JSON-schema keys the Gemini function-declaration parser rejects."""
-    drop = {"$schema", "additionalProperties", "title", "$id", "$ref", "definitions", "examples"}
+    """Strip JSON-schema keys the Gemini function-declaration parser rejects.
+
+    Gemini validates function declarations against its own Schema proto, which
+    has no field for ``additionalProperties``/``default``/``$defs`` and rejects
+    the whole request with INVALID_ARGUMENT ("Invalid value at ... , true").
+    Needed for OpenAI-compatible resellers that proxy to Gemini as well, so
+    this is applied via :func:`build_openai_tools`'s ``gemini_safe`` flag.
+    """
+    drop = {
+        "$schema", "additionalProperties", "title", "$id", "$ref",
+        "definitions", "$defs", "examples", "default",
+    }
     if not isinstance(schema, dict):
         return {"type": "object", "properties": {}}
+    # ``properties`` maps parameter *names*, so its keys must never be treated as
+    # schema metadata: a tool with a parameter literally called "title" would
+    # otherwise lose it and be advertised with an empty properties object.
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        schema = dict(schema)
+        schema["properties"] = {
+            k: (_clean_gemini_schema(v) if isinstance(v, dict) else v)
+            for k, v in props.items()
+        }
+        cleaned = {k: v for k, v in schema.items() if k != "properties"}
+        out = _clean_gemini_schema(cleaned)
+        out["properties"] = schema["properties"]
+        out.setdefault("type", "object")
+        return out
+    # Union types have no Schema equivalent; collapse to the first concrete branch.
+    for key in ("anyOf", "oneOf", "allOf"):
+        if isinstance(schema.get(key), list):
+            branches = [b for b in schema[key] if isinstance(b, dict)]
+            picked = next((b for b in branches if b.get("type") != "null"), None)
+            if picked is not None:
+                merged = {k: v for k, v in schema.items()
+                          if k not in ("anyOf", "oneOf", "allOf")}
+                merged.update(picked)
+                return _clean_gemini_schema(merged)
     out: Dict[str, Any] = {}
     for k, v in schema.items():
         if k in drop:
