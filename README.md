@@ -174,6 +174,23 @@ bash scripts/evaluate_final_answer.sh
 
 ---
 
+
+## Public trajectory release
+
+An anonymized release of the locally available agent trajectories is published with the Hugging Face dataset.
+
+- Dataset directory: [M3-Bench trajectories](https://huggingface.co/datasets/EtaYang10th/Open-M3-Bench/tree/main/trajectories)
+- Coverage and checksums: [`trajectories/manifest.json`](https://huggingface.co/datasets/EtaYang10th/Open-M3-Bench/blob/main/trajectories/manifest.json)
+- Files: `gemini-3.1-pro-preview.json`, `deepseek-v4.1-flash.json`, `deepseek-v4.1-flash_initial.json`, `gpt-6.3-astra.json`, `claude-opus-4.8.json`, `gpt-5.5.json`, and `qwen-3.7-plus.json`
+
+The release contains 1,464 task records across seven runs. Four runs cover all 211 task IDs. Three near-complete runs are included with two, four, and seven missing IDs, which are listed in the manifest. Empty task records were omitted. Credentials, token patterns, local absolute paths, private-network addresses, email addresses, phone numbers, and internal provider or author markers were redacted.
+
+To regenerate the release from local result files, run:
+
+```bash
+python scripts/prepare_public_trajectories.py --output public_trajectories_release
+```
+
 ## Interactive Demo (optional) 💬
 
 Multimodal chat with MCP tools and image uploads.

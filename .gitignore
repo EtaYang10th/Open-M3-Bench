@@ -9,6 +9,7 @@ save/
 log/
 results/
 results_*/
+public_trajectories_release/
 
 json/
 __pycache__/
